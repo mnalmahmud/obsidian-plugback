@@ -25,6 +25,12 @@ import {
 
 const MISSING_LIST = "Your saved plugin and theme list is missing. Restore it to continue syncing.";
 
+function fatal(error: unknown) {
+	return (
+		error instanceof Interrupted ||
+		(error instanceof SyncError && (error.code === "missing-data" || error.code === "invalid-data"))
+	);
+}
 export class Core {
 	private stopped = false;
 	private readonly listeners = new Set<(snapshot: Snapshot) => void>();
@@ -39,6 +45,7 @@ export class Core {
 	private mergeRequested = false;
 	private job: Promise<void> | null = null;
 	private lastNotice = "";
+	private readonly restored = new Map<string, Action>();
 	private view: Omit<Snapshot, "initialized"> = {
 		phase: "idle",
 		data: null,
@@ -104,6 +111,7 @@ export class Core {
 		if (!(kind === "plugin" ? isValidPluginId(id) : isValidThemeName(id))) {
 			return;
 		}
+		this.restored.delete(key({ kind, id, present }));
 		this.generation++;
 		const intent: Intent = {
 			kind,
@@ -228,24 +236,24 @@ export class Core {
 		this.require(guard);
 		return installed;
 	}
-	private async pass(): Promise<void> {
+	private async syncList(guard: Guard) {
 		const { services } = this;
-		const guard = this.guard();
+
 		let data = await services.shared.read();
 		this.require(guard);
 		if (!data && this.device.initialized) {
 			throw new SyncError("missing-data", MISSING_LIST);
 		}
-		let installed = await this.scan(guard);
-		if (!data && !this.device.initialized && !this.mergeRequested) {
+		const installed = await this.scan(guard);
+		if (!data && !this.mergeRequested) {
 			data = await services.shared.update(
 				(current) => current ?? this.captureInstalled(installed),
 				guard,
 			);
 			this.require(guard);
 		}
-		const pending = [...this.device.pending];
-		const accepted = pending.filter((intent) => eligible(intent, installed));
+		const { pending, sequence } = this.device;
+		const accepted = pending.filter((intent) => eligible(intent, installed, data));
 		const consolidating = this.mergeRequested;
 		const hadData = data !== null;
 		if (accepted.length || consolidating) {
@@ -269,11 +277,13 @@ export class Core {
 			}, guard);
 			this.require(guard);
 		}
-		const remaining = this.device.pending.filter(
-			(i) => !pending.some((p) => key(p) === key(i) && p.sequence === i.sequence),
-		);
-		if (!this.device.initialized || remaining.length !== this.device.pending.length) {
-			const next = { ...this.device, initialized: true, pending: remaining };
+		// Acknowledge only changes included in this pass.
+		if (!this.device.initialized || pending.length) {
+			const next = {
+				...this.device,
+				initialized: true,
+				pending: this.device.pending.filter((i) => i.sequence > sequence),
+			};
 			services.device.write(next);
 			this.device = next;
 			this.deviceDirty = false;
@@ -285,7 +295,69 @@ export class Core {
 			throw new SyncError("missing-data", MISSING_LIST);
 		}
 		this.require(guard);
-		const actions = plan(data, installed);
+		return { data, installed };
+	}
+	private async apply(action: Action, guard: Guard): Promise<"synced" | "repaired" | undefined> {
+		for (let attempt = 0; attempt < 2; attempt++) {
+			let repair = false;
+			this.require(guard);
+			try {
+				const prepared = await this.services.extensions.prepare(action, { upgrade: attempt > 0 });
+				this.require(guard);
+				if ("skip" in prepared) {
+					throw new SyncError("operation", prepared.skip);
+				}
+				repair = !!prepared.repair;
+				const alreadyPresent = await this.services.extensions.has(action);
+				this.require(guard);
+				if (alreadyPresent === action.present) {
+					return;
+				}
+				const latest = await this.services.shared.read();
+				this.require(guard);
+				if (!latest) {
+					throw new SyncError("missing-data", MISSING_LIST);
+				}
+				const wanted = (action.kind === "plugin" ? latest.plugins : latest.themes).includes(
+					action.id,
+				);
+				if (wanted !== action.present) {
+					this.dirty = true;
+					return;
+				}
+				await prepared.run();
+				this.require(guard);
+				const present = await this.services.extensions.has(action);
+				this.require(guard);
+				if (present !== action.present) {
+					throw new SyncError(
+						"operation",
+						action.present
+							? `The ${action.kind} installation didn’t finish.`
+							: `The ${action.kind} couldn’t be removed.`,
+					);
+				}
+				if (action.present && this.services.activate) this.restored.set(key(action), action);
+				else this.restored.delete(key(action));
+				return action.present && prepared.repair ? "repaired" : "synced";
+			} catch (error) {
+				if (fatal(error)) {
+					throw error;
+				}
+				if (action.present && repair && attempt === 0) {
+					console.warn("[Plugback] Repair failed; trying the latest compatible version", error);
+					continue;
+				}
+				throw error;
+			}
+		}
+	}
+	private async pass(): Promise<void> {
+		const { services } = this;
+		const guard = this.guard();
+		const { data, installed: initial } = await this.syncList(guard);
+		this.require(guard);
+		const actions = plan(data, initial);
 		const issues = new Map(
 			this.view.issues
 				.filter((i) => actions.some((a) => key(a) === key(i.action)))
@@ -293,86 +365,33 @@ export class Core {
 		);
 		this.publish({
 			data,
-			installed,
+			installed: initial,
 			issues: [...issues.values()],
 		});
-		const changed = { plugin: 0, theme: 0 };
-		const repaired = { plugin: 0, theme: 0 };
+		const totals = { synced: { plugin: 0, theme: 0 }, repaired: { plugin: 0, theme: 0 } };
 		for (const action of actions) {
-			for (let attempt = 0; attempt < 2; attempt++) {
-				let repair = false;
-				this.require(guard);
-				try {
-					const prepared = await services.extensions.prepare(action, { upgrade: attempt > 0 });
-					this.require(guard);
-					if ("skip" in prepared) {
-						throw new SyncError("operation", prepared.skip);
-					}
-					repair = !!prepared.repair;
-					const alreadyPresent = await services.extensions.has(action);
-					this.require(guard);
-					if (alreadyPresent === action.present) {
-						issues.delete(key(action));
-						break;
-					}
-					const latest = await services.shared.read();
-					this.require(guard);
-					if (!latest) {
-						throw new SyncError("missing-data", MISSING_LIST);
-					}
-					const wanted = (action.kind === "plugin" ? latest.plugins : latest.themes).includes(
-						action.id,
-					);
-					if (wanted !== action.present) {
-						this.dirty = true;
-						break;
-					}
-					await prepared.run();
-					this.require(guard);
-					const present = await services.extensions.has(action);
-					this.require(guard);
-					if (present !== action.present) {
-						throw new SyncError(
-							"operation",
-							action.present
-								? `The ${action.kind} installation didn’t finish.`
-								: `The ${action.kind} couldn’t be removed.`,
-						);
-					}
-					issues.delete(key(action));
-					if (action.present && prepared.repair) repaired[action.kind]++;
-					else changed[action.kind]++;
-				} catch (error) {
-					if (
-						error instanceof Interrupted ||
-						(error instanceof SyncError &&
-							(error.code === "missing-data" || error.code === "invalid-data"))
-					) {
-						throw error;
-					}
-					if (action.present && repair && attempt === 0) {
-						console.warn("[Plugback] Repair failed; trying the latest compatible version", error);
-						continue;
-					}
-					console.error(
-						`[Plugback] Couldn’t ${action.present ? "install" : "remove"} ${action.kind} ${action.id}`,
-						error,
-					);
-					issues.set(key(action), { action, ...problem(error, "operation") });
-				}
-				break;
+			try {
+				const result = await this.apply(action, guard);
+				if (result) totals[result][action.kind]++;
+				issues.delete(key(action));
+			} catch (error) {
+				if (fatal(error)) throw error;
+				console.error(
+					`[Plugback] Couldn’t ${action.present ? "install" : "remove"} ${action.kind} ${action.id}`,
+					error,
+				);
+				issues.set(key(action), { action, ...problem(error, "operation") });
 			}
 		}
-		installed = await this.scan(guard);
+		this.require(guard);
+		const installed = await this.scan(guard);
 		this.publish({ installed, issues: [...issues.values()] });
-		if (services.activate) {
-			try {
-				await services.activate(guard);
-			} catch (error) {
-				throw error instanceof SyncError
-					? error
-					: new SyncError("operation", problem(error, "operation").message, error);
-			}
+		await this.checkList(data, guard);
+		this.require(guard);
+		if (services.activate && this.restored.size) {
+			await this.restore(data, guard);
+			this.require(guard);
+			await this.checkList(data, guard);
 			this.require(guard);
 		}
 		this.publish({
@@ -383,10 +402,8 @@ export class Core {
 			error: null,
 			lastChecked: services.now(),
 		});
-		for (const [verb, counts] of [
-			["synced", changed],
-			["repaired", repaired],
-		] as const) {
+		for (const verb of ["synced", "repaired"] as const) {
+			const counts = totals[verb];
 			const parts = [];
 			for (const kind of ["plugin", "theme"] as const) {
 				const count = counts[kind];
@@ -394,6 +411,29 @@ export class Core {
 			}
 			if (parts.length) services.notify(`Plugback: ${verb} ${parts.join(" and ")}.`);
 		}
+	}
+	private async checkList(data: Data, guard: Guard) {
+		const latest = await this.services.shared.read();
+		this.require(guard);
+		if (!latest) throw new SyncError("missing-data", MISSING_LIST);
+		if (JSON.stringify(latest) !== JSON.stringify(data)) {
+			this.dirty = true;
+			throw new Interrupted();
+		}
+	}
+	private async restore(data: Data, guard: Guard) {
+		const restored = [...this.restored.values()].filter(({ kind, id }) =>
+			(kind === "plugin" ? data.plugins : data.themes).includes(id),
+		);
+		try {
+			if (restored.length) await this.services.activate?.(guard, restored);
+		} catch (error) {
+			throw error instanceof SyncError
+				? error
+				: new SyncError("operation", problem(error, "operation").message, error);
+		}
+		this.require(guard);
+		this.restored.clear();
 	}
 	private captureInstalled(installed: Installed): Data {
 		return createData(

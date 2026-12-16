@@ -202,7 +202,7 @@ export interface Services {
 	device: DeviceStore;
 	extensions: Extensions;
 	observe(listener: (event: NativeEvent) => void): () => void;
-	activate?(guard: Guard): Promise<void>;
+	activate?(guard: Guard, restored: readonly Action[]): Promise<void>;
 	notify(message: string): void;
 	now(): number;
 }
@@ -232,10 +232,12 @@ export function noticeMessage(error: unknown): string {
 export function key(value: Action): string {
 	return `${value.kind}:${value.id}`;
 }
-export function eligible(intent: Intent, installed: Installed): boolean {
-	return (intent.kind === "plugin" ? installed.managedPlugins : installed.managedThemes).has(
-		intent.id,
-	);
+export function eligible(intent: Intent, installed: Installed, data: Data | null): boolean {
+	const plugin = intent.kind === "plugin";
+	const managed = plugin ? installed.managedPlugins : installed.managedThemes;
+	// A directory omission must not undo a local removal from the saved list.
+	const saved = plugin ? data?.plugins : data?.themes;
+	return managed.has(intent.id) || (!intent.present && !!saved?.includes(intent.id));
 }
 export function mergeIntents(data: Data, intents: readonly Intent[], selfId: string): Data {
 	const plugins = new Set(data.plugins);

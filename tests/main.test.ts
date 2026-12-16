@@ -174,9 +174,11 @@ void test("production bundle starts, installs missing bytes, preserves settings,
 	assert.deepEqual(f.notices, ["Plugback: synced 1 plugin."]);
 	assert.ok(f.calls.includes("enable:one"));
 	assert.equal(f.files.content.get(".custom/plugins/one/data.json"), '{"user":"settings"}');
+	delete f.manager.plugins.one;
 	const originalData = f.files.content.get(".custom/plugins/plugback/data.json");
 	await f.plugin.check();
 	assert.equal(f.files.content.get(".custom/plugins/plugback/data.json"), originalData);
+	assert.equal(f.calls.filter((c) => c === "enable:one").length, 1);
 	f.plugin.onunload();
 	assert.equal(f.plugin.core.snapshot.phase, "stopped");
 	assert.equal(f.manager.installPlugin, originalInstall);

@@ -93,7 +93,7 @@ interface LifecycleHook {
 	runManaged<T>(id: string, operation: () => Promise<T>): Promise<T>;
 }
 
-function stringProperty(value: unknown, property: "id" | "name"): string | null {
+function stringProperty(value: unknown, property: "id" | "name" | "cssTheme"): string | null {
 	if (!value || typeof value !== "object") {
 		return null;
 	}
@@ -146,6 +146,18 @@ export function createLifecycleHook(
 					console.error("[Plugback] Native lifecycle observation failed", error);
 				}
 			};
+			const confirm = async (id: string, present: boolean, operation: number) => {
+				try {
+					if (!active || observer.isIgnored?.(id)) return;
+					const installed = await observer.hasValidInstallation(id);
+					// A slow inspection must not replace a newer confirmed action.
+					if (!active || installed !== present || operation <= (confirmed.get(id) ?? 0)) return;
+					confirmed.set(id, operation);
+					emit({ type: "changed", action: { kind, id, present } });
+				} catch (error) {
+					console.error("[Plugback] Native lifecycle observation failed", error);
+				}
+			};
 			const wrap = (
 				method: string,
 				present: boolean,
@@ -165,18 +177,7 @@ export function createLifecycleHook(
 					emit({ type: "started" });
 					try {
 						const result = await original.apply(manager, args);
-						try {
-							if (active && id !== null && !observer.isIgnored?.(id)) {
-								const installed = await observer.hasValidInstallation(id);
-								// A slow inspection must not replace a newer confirmed action.
-								if (active && installed === present && operation > (confirmed.get(id) ?? 0)) {
-									confirmed.set(id, operation);
-									emit({ type: "changed", action: { kind, id, present } });
-								}
-							}
-						} catch (error) {
-							console.error("[Plugback] Native lifecycle observation failed", error);
-						}
+						if (id !== null) await confirm(id, present, operation);
 						return result;
 					} finally {
 						emit({ type: "finished" });
@@ -462,32 +463,34 @@ export class ObsidianExtensions implements Extensions {
 			console.warn("[Plugback] Could not refresh theme metadata", error);
 		}
 	}
-	async restoreActivation(alive: () => boolean): Promise<void> {
-		const adapter = this.app.vault.adapter;
-		const dir = this.app.vault.configDir;
+	private async readSetting(file: string): Promise<unknown> {
+		const { adapter, configDir } = this.app.vault;
+		const path = `${configDir}/${file}.json`;
+		return (await adapter.exists(path)) ? (JSON.parse(await adapter.read(path)) as unknown) : null;
+	}
+	async restoreActivation(alive: Guard, restored: readonly Action[]): Promise<void> {
+		const plugins = new Set<string>();
+		const themes = new Set<string>();
+		for (const { kind, id } of restored) {
+			if (kind === "plugin") plugins.add(id);
+			else themes.add(id);
+		}
+		if (!alive()) return;
 		try {
-			if (await adapter.exists(`${dir}/community-plugins.json`)) {
-				const raw: unknown = JSON.parse(await adapter.read(`${dir}/community-plugins.json`));
-				if (Array.isArray(raw)) {
-					for (const id of raw as unknown[]) {
-						if (
-							typeof id === "string" &&
-							this.inspector.valid("plugin", id) &&
-							(await this.registry.isOfficialPlugin(id)) &&
-							!this.plugins.plugins?.[id] &&
-							(await this.inspector.has("plugin", id))
-						) {
-							if (!alive()) {
-								return;
-							}
-							const current: unknown = JSON.parse(
-								await adapter.read(`${dir}/community-plugins.json`),
-							);
-							if (!alive()) return;
-							if (Array.isArray(current) && current.includes(id))
-								await this.plugins.enablePlugin(id);
-						}
-					}
+			const enabled = plugins.size ? await this.readSetting("community-plugins") : null;
+			if (Array.isArray(enabled)) {
+				for (const id of enabled as unknown[]) {
+					if (!alive()) return;
+					if (typeof id !== "string" || !plugins.has(id) || this.plugins.plugins?.[id]) continue;
+					if (
+						!(await this.registry.isOfficialPlugin(id)) ||
+						!(await this.inspector.has("plugin", id))
+					)
+						continue;
+					if (!alive()) return;
+					const current = await this.readSetting("community-plugins");
+					if (!alive()) return;
+					if (Array.isArray(current) && current.includes(id)) await this.plugins.enablePlugin(id);
 				}
 			}
 		} catch (error) {
@@ -497,33 +500,13 @@ export class ObsidianExtensions implements Extensions {
 				error,
 			);
 		}
+		if (!themes.size || !alive()) return;
 		try {
-			if (await adapter.exists(`${dir}/appearance.json`)) {
-				const raw: unknown = JSON.parse(await adapter.read(`${dir}/appearance.json`));
-				const name =
-					raw && typeof raw === "object"
-						? (
-								raw as {
-									cssTheme?: unknown;
-								}
-							).cssTheme
-						: null;
-				if (
-					typeof name === "string" &&
-					(await this.registry.isOfficialTheme(name)) &&
-					(await this.inspector.has("theme", name)) &&
-					alive()
-				) {
-					const current: unknown = JSON.parse(await adapter.read(`${dir}/appearance.json`));
-					if (
-						current &&
-						typeof current === "object" &&
-						(current as { cssTheme?: unknown }).cssTheme === name &&
-						alive()
-					)
-						await this.themes.setTheme?.(name);
-				}
-			}
+			const selected = async () => stringProperty(await this.readSetting("appearance"), "cssTheme");
+			const name = await selected();
+			if (!name || !themes.has(name) || !(await this.registry.isOfficialTheme(name))) return;
+			if (!(await this.inspector.has("theme", name)) || !alive()) return;
+			if ((await selected()) === name && alive()) await this.themes.setTheme?.(name);
 		} catch (error) {
 			throw new SyncError(
 				"operation",
@@ -715,7 +698,8 @@ export function connect(plugin: Plugin) {
 		device,
 		extensions,
 		seed,
-		activate: (guard: () => boolean) => extensions.restoreActivation(guard),
+		activate: (guard: Guard, restored: readonly Action[]) =>
+			extensions.restoreActivation(guard, restored),
 		notify: (message: string) => {
 			new Notice(message, 8000);
 		},

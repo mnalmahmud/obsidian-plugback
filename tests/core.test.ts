@@ -287,15 +287,50 @@ void test("sustained changes bound immediate retries and expose waiting status",
 	await core.check();
 	assert.equal(core.snapshot.phase, "idle");
 });
-void test("successful checks restore activation; missing sync data blocks activation", async () => {
+void test("a temporary directory omission cannot undo saved removals", async () => {
 	const f = fixture();
+	f.data = createData(["p1"], ["Minimal"], "plugback");
+	f.plugins.clear();
+	f.officialPlugins.delete("p1");
+	f.officialThemes.delete("Minimal");
+	const core = f.core();
+	core.record("plugin", "p1", false);
+	core.record("theme", "Minimal", false);
+	await core.check();
+	assert.deepEqual(f.data, createData([], [], "plugback"));
+	f.officialPlugins.add("p1");
+	f.officialThemes.add("Minimal");
+	await core.check();
+	assert.deepEqual(f.operations, []);
+});
+void test("a remote addition during installation is included before reporting idle", async () => {
+	const f = fixture();
+	f.plugins.clear();
+	f.hooks.run = () => {
+		f.data = createData(["p1", "p2"], [], "plugback");
+	};
+	const core = f.core();
+	await core.check();
+	assert.deepEqual(core.snapshot.data, f.data);
+	assert.equal(core.snapshot.installed?.plugins.has("p2"), true);
+	assert.equal(core.snapshot.phase, "idle");
+});
+void test("only newly restored items trigger activation, once", async () => {
+	const f = fixture();
+	f.data = createData(["p1", "p2"], ["Minimal"], "plugback");
 	let activations = 0;
-	f.services.activate = async (guard) => {
+	f.services.activate = async (guard, items) => {
+		assert.deepEqual(
+			items.map((a) => a.id),
+			["p2", "Minimal"],
+		);
 		if (guard()) {
 			activations++;
 		}
 	};
 	const core = f.core();
+	await core.check();
+	assert.equal(activations, 1);
 	await core.check();
 	assert.equal(activations, 1);
 	f.data = null;
@@ -626,4 +661,19 @@ void test("activation failure preserves the latest inventory and clears repaired
 	assert.equal(core.snapshot.error?.code, "operation");
 	assert.equal(core.snapshot.installed?.plugins.has("p2"), true);
 	assert.deepEqual(core.snapshot.issues, []);
+});
+
+void test("changes during activation are reconciled without activating the same plugin twice", async () => {
+	const f = fixture();
+	f.plugins.clear();
+	const activated: string[] = [];
+	f.services.activate = async (_, items) => {
+		activated.push(...items.map((item) => item.id));
+		f.data = createData(["p1", "p2"], [], "plugback");
+	};
+	const core = f.core();
+	await core.check();
+	assert.deepEqual(activated, ["p1", "p2"]);
+	assert.deepEqual(core.snapshot.data, f.data);
+	assert.equal(core.snapshot.phase, "idle");
 });

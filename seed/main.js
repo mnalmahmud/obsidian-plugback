@@ -2,6 +2,13 @@ const { Plugin, Notice, normalizePath, requestUrl, requireApiVersion } = require
 const ID = "plugback";
 const REPO = "mnalmahmud/obsidian-plugback";
 
+async function releaseManifest(path) {
+	const { json } = await requestUrl({
+		url: `https://github.com/${REPO}/releases/${path}/manifest.json`,
+	});
+	return json;
+}
+
 class PlugbackSeed extends Plugin {
 	#alive;
 	#complete;
@@ -53,10 +60,7 @@ class PlugbackSeed extends Plugin {
 		);
 	}
 	async #latest() {
-		const response = await requestUrl({
-			url: `https://github.com/${REPO}/releases/latest/download/manifest.json`,
-		});
-		const manifest = response.json;
+		const manifest = await releaseManifest("latest/download");
 		if (!this.#valid(manifest))
 			throw new Error("Plugback’s downloaded installation information is invalid.");
 		if (!this.#alive || requireApiVersion(manifest.minAppVersion)) return manifest;
@@ -75,11 +79,7 @@ class PlugbackSeed extends Plugin {
 			)
 				continue;
 			try {
-				const candidate = (
-					await requestUrl({
-						url: `https://github.com/${REPO}/releases/download/${version}/manifest.json`,
-					})
-				).json;
+				const candidate = await releaseManifest(`download/${version}`);
 				if (
 					this.#valid(candidate) &&
 					candidate.version === version &&

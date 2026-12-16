@@ -239,30 +239,18 @@ export class Registry {
 		this.inflight.set(url, job);
 		return job;
 	}
-	private async plugins(refresh = false): Promise<Map<string, string>> {
-		const entries = await this.directory(
+	private plugins(refresh = false) {
+		return this.directory(
 			PLUGINS_REGISTRY_URL,
 			(e) => (isValidPluginId(e.id) && isValidRepo(e.repo) ? e.id : null),
 			refresh,
 		);
-		return new Map([...entries].map(([id, e]) => [id, e.repo as string]));
 	}
-	private async themes(refresh = false): Promise<Map<string, ThemeEntry>> {
-		const entries = await this.directory(
+	private themes(refresh = false) {
+		return this.directory(
 			THEMES_REGISTRY_URL,
 			(e) => (isValidThemeName(e.name) && isValidRepo(e.repo) ? e.name : null),
 			refresh,
-		);
-		return new Map(
-			[...entries].map(([name, e]) => [
-				name,
-				{
-					repo: e.repo as string,
-					author: typeof e.author === "string" ? e.author : "",
-					branch: branch(e.branch),
-					legacy: e.legacy === true,
-				},
-			]),
 		);
 	}
 	async getOfficialPluginIds(options?: { refresh?: boolean }): Promise<Set<string>> {
@@ -344,40 +332,45 @@ export class Registry {
 		}
 		return null;
 	}
+	private async selectRelease(
+		kind: "plugin" | "theme",
+		id: string,
+		repo: string,
+		preferredVersion?: string,
+		ref = "HEAD",
+	): Promise<Release | { ok: false; reason: string }> {
+		if (preferredVersion !== undefined) {
+			const preferred = await this.release(repo, preferredVersion, kind, id);
+			if (preferred && this.compatible(preferred.manifest)) return preferred;
+		}
+		const latest = manifest(
+			await this.deps.fetchJson(`https://raw.githubusercontent.com/${repo}/${ref}/manifest.json`),
+			kind,
+		);
+		if (!latest) return { ok: false, reason: `The ${kind}’s information is invalid.` };
+		if ((kind === "plugin" ? latest.id : latest.name) !== id)
+			return { ok: false, reason: `The ${kind}’s information identifies a different ${kind}.` };
+		const published = await this.release(repo, latest.version, kind, id);
+		if (published && this.compatible(published.manifest)) return published;
+		if (!published && kind === "theme" && this.compatible(latest))
+			return { manifest: latest, tag: latest.version };
+		return (
+			(await this.older(repo, ref, kind, id)) ?? {
+				ok: false,
+				reason: `No compatible version of this ${kind} is available for this device.`,
+			}
+		);
+	}
 	async resolvePlugin(id: string, preferredVersion?: string): Promise<PluginResolution> {
 		if (!isValidPluginId(id)) {
 			return { ok: false, reason: "Invalid plugin ID." };
 		}
-		const repo = (await this.plugins()).get(id);
-		if (!repo) {
+		const repo = (await this.plugins()).get(id)?.repo;
+		if (!isValidRepo(repo)) {
 			return { ok: false, reason: "This plugin isn’t in the community plugin directory." };
 		}
-		let selected =
-			preferredVersion === undefined
-				? null
-				: await this.release(repo, preferredVersion, "plugin", id);
-		if (!selected || !this.compatible(selected.manifest)) {
-			const latest = manifest(
-				await this.deps.fetchJson(`https://raw.githubusercontent.com/${repo}/HEAD/manifest.json`),
-				"plugin",
-			);
-			if (!latest) {
-				return { ok: false, reason: "The plugin’s information is invalid." };
-			}
-			if (latest.id !== id) {
-				return { ok: false, reason: "The plugin’s information identifies a different plugin." };
-			}
-			selected = await this.release(repo, latest.version, "plugin", id);
-			if (!selected || !this.compatible(selected.manifest)) {
-				selected = await this.older(repo, "HEAD", "plugin", id);
-			}
-		}
-		if (!selected) {
-			return {
-				ok: false,
-				reason: "No compatible version of this plugin is available for this device.",
-			};
-		}
+		const selected = await this.selectRelease("plugin", id, repo, preferredVersion);
+		if ("reason" in selected) return selected;
 		return {
 			ok: true,
 			repo,
@@ -391,48 +384,30 @@ export class Registry {
 		if (!isValidThemeName(name)) {
 			return { ok: false, reason: "Invalid theme name." };
 		}
-		const entry = (await this.themes()).get(name);
-		if (!entry) {
+		const raw = (await this.themes()).get(name);
+		if (!raw || !isValidRepo(raw.repo)) {
 			return { ok: false, reason: "This theme isn’t in the community theme directory." };
 		}
+		const entry: ThemeEntry = {
+			repo: raw.repo,
+			author: typeof raw.author === "string" ? raw.author : "",
+			branch: branch(raw.branch),
+			legacy: raw.legacy === true,
+		};
 		if (entry.legacy) {
 			return {
 				ok: false,
 				reason: "This theme is marked as incompatible with current versions of Obsidian.",
 			};
 		}
-		const ref = entry.branch ?? "HEAD";
-		let selected =
-			preferredVersion === undefined
-				? null
-				: await this.release(entry.repo, preferredVersion, "theme", name);
-		if (!selected || !this.compatible(selected.manifest)) {
-			const latest = manifest(
-				await this.deps.fetchJson(
-					`https://raw.githubusercontent.com/${entry.repo}/${ref}/manifest.json`,
-				),
-				"theme",
-			);
-			if (!latest) {
-				return { ok: false, reason: "The theme’s information is invalid." };
-			}
-			if (latest.name !== name) {
-				return { ok: false, reason: "The theme’s information identifies a different theme." };
-			}
-			selected = await this.release(entry.repo, latest.version, "theme", name);
-			if (!selected && this.compatible(latest)) {
-				selected = { manifest: latest, tag: latest.version };
-			}
-			if (!selected || !this.compatible(selected.manifest)) {
-				selected = await this.older(entry.repo, ref, "theme", name);
-			}
-		}
-		if (!selected) {
-			return {
-				ok: false,
-				reason: "No compatible version of this theme is available for this device.",
-			};
-		}
+		const selected = await this.selectRelease(
+			"theme",
+			name,
+			entry.repo,
+			preferredVersion,
+			entry.branch,
+		);
+		if ("reason" in selected) return selected;
 		return {
 			ok: true,
 			name,

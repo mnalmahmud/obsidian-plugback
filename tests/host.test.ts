@@ -397,48 +397,49 @@ void test("native adapter refuses unlisted and protected removals", async () => 
 	assert.equal(f.calls.length, 0);
 });
 
-void test("activation preserves disabled plugins and honors lifetime after inspection", async () => {
-	const f = hostFixture();
-	f.files.put("plugin", "one");
-	f.files.put("plugin", "disabled");
-	f.files.put("plugin", "custom");
-	f.files.put("theme", "Minimal");
-	f.files.content.set(".config/community-plugins.json", '["one","custom"]');
-	f.files.content.set(".config/appearance.json", '{"cssTheme":"Minimal"}');
-	await f.extensions.restoreActivation(() => true);
-	assert.deepEqual(f.calls, ["enable:one", "theme:Minimal"]);
-	f.calls.length = 0;
-	await f.extensions.restoreActivation(() => false);
-	assert.equal(f.calls.length, 0);
-});
-
-void test("activation respects enabled-plugin and theme settings changed during inspection", async () => {
+const restored = [
+	{ kind: "plugin", id: "one", present: true },
+	{ kind: "theme", id: "Minimal", present: true },
+] as const;
+function activationFixture() {
 	const f = hostFixture();
 	f.files.put("plugin", "one");
 	f.files.put("theme", "Minimal");
 	f.files.content.set(".config/community-plugins.json", '["one"]');
 	f.files.content.set(".config/appearance.json", '{"cssTheme":"Minimal"}');
+	return f;
+}
+void test("activation preserves disabled plugins and honors lifetime after inspection", async () => {
+	const f = activationFixture();
+	f.files.put("plugin", "disabled");
+	f.files.put("plugin", "custom");
+	f.files.content.set(".config/community-plugins.json", '["one","custom"]');
+	await f.extensions.restoreActivation(() => true, restored);
+	assert.deepEqual(f.calls, ["enable:one", "theme:Minimal"]);
+	f.calls.length = 0;
+	await f.extensions.restoreActivation(() => false, restored);
+	assert.equal(f.calls.length, 0);
+});
+
+void test("activation respects enabled-plugin and theme settings changed during inspection", async () => {
+	const f = activationFixture();
 	f.files.beforeRead = (path) => {
 		if (path.endsWith("/one/manifest.json"))
 			f.files.content.set(".config/community-plugins.json", "[]");
 		if (path.endsWith("/Minimal/manifest.json"))
 			f.files.content.set(".config/appearance.json", '{"cssTheme":"Things"}');
 	};
-	await f.extensions.restoreActivation(() => true);
+	await f.extensions.restoreActivation(() => true, restored);
 	assert.deepEqual(f.calls, []);
 });
 
 void test("activation errors identify whether enabling plugins or applying the theme failed", async () => {
-	const f = hostFixture();
-	f.files.put("plugin", "one");
-	f.files.put("theme", "Minimal");
-	f.files.content.set(".config/community-plugins.json", '["one"]');
-	f.files.content.set(".config/appearance.json", '{"cssTheme":"Minimal"}');
+	const f = activationFixture();
 	f.manager.enablePlugin = async () => {
 		throw new Error("Plugin failed");
 	};
 	await assert.rejects(
-		f.extensions.restoreActivation(() => true),
+		f.extensions.restoreActivation(() => true, restored),
 		{
 			message: "couldn’t enable your restored plugins: Plugin failed",
 		},
@@ -448,7 +449,7 @@ void test("activation errors identify whether enabling plugins or applying the t
 		throw new Error("Theme failed");
 	};
 	await assert.rejects(
-		f.extensions.restoreActivation(() => true),
+		f.extensions.restoreActivation(() => true, restored),
 		{
 			message: "couldn’t apply your restored theme: Theme failed",
 		},
