@@ -12,6 +12,11 @@ assert.equal(
 	manifest.minAppVersion,
 	"versions.json does not match the manifest",
 );
+assert.equal(
+	read("seed/manifest.json").version,
+	manifest.version,
+	"seed/manifest.json and manifest.json versions differ",
+);
 if (process.env.GITHUB_REF_TYPE === "tag")
 	assert.equal(
 		process.env.GITHUB_REF_NAME,

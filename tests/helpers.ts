@@ -1,15 +1,12 @@
 import { Buffer } from "node:buffer";
 import { Core } from "../src/core.ts";
 import {
-	createData,
-	type Data,
-	emptyDevice,
 	Interrupted,
+	key,
 	type Action,
-	type Guard,
-	type Installed,
-	type Services,
+	type List,
 	type NativeEvent,
+	type Services,
 } from "../src/data.ts";
 
 export function deferred<T>() {
@@ -19,40 +16,28 @@ export function deferred<T>() {
 	});
 	return { promise, resolve };
 }
-export function fixture(initialized = true) {
+/** One device with "plugin:p1" listed, applied, and installed. */
+export function fixture() {
 	const state = {
-		data: createData(["p1"], [], "plugback") as Data | null,
-		device: { ...emptyDevice(), initialized },
+		list: new Map([["plugin:p1", 1]]) as List,
+		applied: new Map([["plugin:p1", 1]]) as List,
 		sharedWriteError: false,
 		deviceWriteError: false,
-		deviceReadError: false,
-		updates: 0,
 		scans: 0,
-		deviceWrites: 0,
 	};
-	const plugins = new Map([["p1", "Plugin One"]]);
-	const themes = new Map<string, string>();
-	const officialPlugins = new Set(["p1", "p2", "remote"]);
-	const officialThemes = new Set(["Minimal", "Things"]);
-	const operations: Action[] = [];
+	const installed = new Map([["plugin:p1", "Plugin One"]]);
+	const directory = new Set(["plugin:p1", "plugin:p2", "theme:Minimal", "theme:Things"]);
+	const operations: string[] = [];
 	const notifications: string[] = [];
 	const hooks = {
-		read: null as (() => Promise<void> | void) | null,
-		update: null as (() => Promise<void> | void) | null,
-		scan: null as (() => Promise<void> | void) | null,
+		read: null as (() => void) | null,
+		update: null as (() => void) | null,
+		scan: null as (() => void) | null,
 		prepare: null as ((action: Action) => Promise<void> | void) | null,
-		run: null as ((action: Action) => Promise<void> | void) | null,
+		run: null as ((action: Action) => void) | null,
 	};
 	let listener: ((event: NativeEvent) => void) | null = null;
-	const installed = (): Installed => ({
-		plugins: new Map(plugins),
-		themes: new Map(themes),
-		managedPlugins: new Set(officialPlugins),
-		managedThemes: new Set(officialThemes),
-	});
 	const services: Services = {
-		selfId: "plugback",
-		now: () => 1000,
 		notify: (message) => {
 			notifications.push(message);
 		},
@@ -63,75 +48,61 @@ export function fixture(initialized = true) {
 			};
 		},
 		device: {
-			read: () => {
-				if (state.deviceReadError) throw new Error("Local storage unavailable");
-				return structuredClone(state.device);
-			},
+			read: () => new Map(state.applied),
 			write: (next) => {
-				if (state.deviceWriteError) {
-					throw new Error("Local storage unavailable");
-				}
-				state.device = structuredClone(next);
-				state.deviceWrites++;
+				if (state.deviceWriteError) throw new Error("Local storage unavailable");
+				state.applied = new Map(next);
 			},
 		},
 		shared: {
 			read: async () => {
-				await hooks.read?.();
-				return structuredClone(state.data);
+				hooks.read?.();
+				return new Map(state.list);
 			},
-			update: async (transform: (value: Data | null) => Data, guard: Guard) => {
-				await hooks.update?.();
-				if (!guard()) {
-					throw new Interrupted();
-				}
-				if (state.sharedWriteError) {
-					throw new Error("Disk full");
-				}
-				state.data = transform(structuredClone(state.data));
-				state.updates++;
-				return structuredClone(state.data);
+			update: async (transform, guard) => {
+				hooks.update?.();
+				if (!guard()) throw new Interrupted();
+				if (state.sharedWriteError) throw new Error("Disk full");
+				state.list = transform(new Map(state.list));
+				return new Map(state.list);
 			},
 		},
 		extensions: {
 			scan: async () => {
 				state.scans++;
-				await hooks.scan?.();
-				return installed();
+				hooks.scan?.();
+				return { names: new Map(installed), directory: new Set(directory) };
 			},
 			prepare: async (action) => {
 				await hooks.prepare?.(action);
-				if (!(action.kind === "plugin" ? officialPlugins : officialThemes).has(action.id)) {
-					return { skip: "Unlisted extension" };
-				}
 				return {
 					run: async () => {
-						operations.push(action);
-						await hooks.run?.(action);
-						const targets = action.kind === "plugin" ? plugins : themes;
-						if (action.present) {
-							targets.set(action.id, action.id);
-						} else {
-							targets.delete(action.id);
-						}
+						operations.push(`${action.present ? "install" : "remove"} ${key(action)}`);
+						hooks.run?.(action);
+						if (action.present) installed.set(key(action), action.id);
+						else installed.delete(key(action));
 					},
 				};
 			},
-			has: (action) =>
-				Promise.resolve((action.kind === "plugin" ? plugins : themes).has(action.id)),
+			has: (action) => Promise.resolve(installed.has(key(action))),
 		},
 	};
+	const emit = (event: NativeEvent) => listener?.(event);
 	return Object.assign(state, {
 		services,
 		hooks,
-		plugins,
-		themes,
-		officialPlugins,
-		officialThemes,
+		installed,
+		directory,
 		operations,
 		notifications,
 		core: () => new Core(services),
-		emit: (event: NativeEvent) => listener?.(event),
+		emit,
+		uninstall: (item: string) => {
+			emit({ type: "started" });
+			installed.delete(item);
+			emit({ type: "removed", key: item });
+			emit({ type: "finished" });
+		},
 	});
 }
 

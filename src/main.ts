@@ -21,11 +21,7 @@ export default class PlugbackPlugin extends Plugin {
 		try {
 			const integration = connect(this);
 			this.integration = integration;
-			this.core = new Core({
-				...integration,
-				selfId: this.manifest.id,
-				now: Date.now,
-			});
+			this.core = new Core(integration);
 			this.registerDomEvent(window, "focus", this.requestCheck);
 			this.registerDomEvent(window, "online", this.requestCheck);
 			this.registerDomEvent(document, "visibilitychange", () => {

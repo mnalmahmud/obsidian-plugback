@@ -7,7 +7,6 @@ import {
 	parseSemver,
 	compareSemver,
 } from "../src/registry.ts";
-import { deferred } from "./helpers.ts";
 
 function registry(mobile = false) {
 	const replies = new Map<string, unknown>([
@@ -33,9 +32,7 @@ function registry(mobile = false) {
 		fetchJson: (url) => {
 			calls.push(url);
 			const value = replies.get(url);
-			return value === undefined || value instanceof Error
-				? Promise.reject(value ?? new Error("404"))
-				: Promise.resolve(value);
+			return value instanceof Error ? Promise.reject(value) : Promise.resolve(value ?? null);
 		},
 	});
 	return {
@@ -54,46 +51,22 @@ const plugin = (version = "1.0.0", minAppVersion = "1.0.0", isDesktopOnly = fals
 	minAppVersion,
 	isDesktopOnly,
 });
-void test("directory cache coalesces requests, refreshes, expires, and rejects invalid responses", async () => {
+void test("directory cache is reused, expires, and rejects invalid responses", async () => {
 	const f = registry();
-	await Promise.all([f.instance.getOfficialPluginIds(), f.instance.getOfficialPluginIds()]);
+	const ids = async () => [...(await f.instance.directory("plugin")).keys()];
+	await ids();
+	assert.deepEqual(await ids(), ["one"]);
 	assert.equal(f.calls.length, 1);
-	await f.instance.getOfficialPluginIds();
-	assert.equal(f.calls.length, 1);
-	const ids = await f.instance.getOfficialPluginIds();
-	ids.clear();
-	assert.equal((await f.instance.getOfficialPluginIds()).has("one"), true);
-	assert.equal(f.calls.length, 1);
-	await f.instance.getOfficialPluginIds({ refresh: true });
-	assert.equal(f.calls.length, 2);
 	f.advance();
-	await f.instance.getOfficialPluginIds();
-	assert.equal(f.calls.length, 3);
+	await ids();
+	assert.equal(f.calls.length, 2);
 	for (const raw of [[], {}, [{ id: "../bad", repo: "a/b" }], [{ id: "one", repo: "../bad" }]]) {
-		f.instance.clearCache();
+		f.advance();
 		f.replies.set(PLUGINS_REGISTRY_URL, raw);
-		await assert.rejects(f.instance.getOfficialPluginIds());
+		await assert.rejects(ids());
 	}
 	f.replies.set(PLUGINS_REGISTRY_URL, [{ id: "one", repo: "owner/one" }, null]);
-	assert.equal((await f.instance.getOfficialPluginIds()).has("one"), true);
-});
-void test("clearing the cache prevents an old in-flight response from repopulating it", async () => {
-	const waiting = deferred<unknown>();
-	let requests = 0;
-	const r = new Registry({
-		isMobile: false,
-		supportsVersion: () => true,
-		now: () => 0,
-		fetchJson: () => {
-			requests++;
-			return requests === 1 ? waiting.promise : Promise.resolve([{ id: "new", repo: "owner/new" }]);
-		},
-	});
-	const old = r.getOfficialPluginIds();
-	r.clearCache();
-	waiting.resolve([{ id: "old", repo: "owner/old" }]);
-	await old;
-	assert.deepEqual([...(await r.getOfficialPluginIds())], ["new"]);
+	assert.deepEqual(await ids(), ["one"]);
 });
 void test("plugin compatibility is checked against the selected release, not the branch manifest", async () => {
 	const f = registry();
@@ -110,9 +83,9 @@ void test("plugin compatibility is checked against the selected release, not the
 		"https://github.com/owner/one/releases/download/1.10.0/manifest.json",
 		plugin("1.10.0"),
 	);
-	const result = await f.instance.resolvePlugin("one");
+	const result = await f.instance.resolve("plugin", "one");
 	assert.ok(result.ok);
-	assert.equal(result.installVersion, "1.10.0");
+	assert.equal(result.tag, "1.10.0");
 });
 void test("mobile falls back past desktop-only releases and accepts v-prefixed tags", async () => {
 	const f = registry(true);
@@ -129,9 +102,9 @@ void test("mobile falls back past desktop-only releases and accepts v-prefixed t
 		plugin("2.0.0", "1.0.0", true),
 	);
 	f.replies.set("https://github.com/owner/one/releases/download/v1.0.0/manifest.json", plugin());
-	const result = await f.instance.resolvePlugin("one");
+	const result = await f.instance.resolve("plugin", "one");
 	assert.ok(result.ok);
-	assert.equal(result.installVersion, "v1.0.0");
+	assert.equal(result.tag, "v1.0.0");
 });
 void test("invalid metadata and identity mismatches are rejected before resolving releases", async () => {
 	for (const kind of ["plugin", "theme"] as const) {
@@ -145,7 +118,9 @@ void test("invalid metadata and identity mismatches are rejected before resolvin
 				? plugin()
 				: { name: "Minimal", author: "A", version: "1.0.0", minAppVersion: "1.0.0" };
 		const resolve = () =>
-			kind === "plugin" ? f.instance.resolvePlugin("one") : f.instance.resolveTheme("Minimal");
+			kind === "plugin"
+				? f.instance.resolve("plugin", "one")
+				: f.instance.resolve("theme", "Minimal");
 		f.replies.set(url, { ...valid, version: "invalid" });
 		assert.deepEqual(await resolve(), {
 			ok: false,
@@ -179,11 +154,11 @@ void test("recorded versions are preferred without a branch lookup, with incompa
 		f.replies.set(release, old);
 		const resolve = () =>
 			kind === "plugin"
-				? f.instance.resolvePlugin("one", "0.9.0")
-				: f.instance.resolveTheme("Minimal", "0.9.0");
+				? f.instance.resolve("plugin", "one", "0.9.0")
+				: f.instance.resolve("theme", "Minimal", "0.9.0");
 		let result = await resolve();
 		assert.ok(result.ok);
-		assert.equal("installVersion" in result ? result.installVersion : result.version, "0.9.0");
+		assert.equal(result.tag, "0.9.0");
 		assert.equal(f.calls.includes(branch), false);
 		f.replies.set(release, { ...old, minAppVersion: "2.0.0" });
 		f.replies.set(branch, current);
@@ -193,24 +168,26 @@ void test("recorded versions are preferred without a branch lookup, with incompa
 		);
 		result = await resolve();
 		assert.ok(result.ok);
-		assert.equal("installVersion" in result ? result.installVersion : result.version, "1.0.0");
+		assert.equal(result.tag, "1.0.0");
 	}
 });
 
 void test("unpublished versions, wrong identities, and mismatched release versions are rejected", async () => {
 	const f = registry();
 	f.replies.set("https://raw.githubusercontent.com/owner/one/HEAD/manifest.json", plugin());
-	assert.equal((await f.instance.resolvePlugin("one")).ok, false);
+	assert.equal((await f.instance.resolve("plugin", "one")).ok, false);
+	f.advance();
 	f.replies.set("https://github.com/owner/one/releases/download/1.0.0/manifest.json", {
 		...plugin(),
 		id: "wrong",
 	});
-	assert.equal((await f.instance.resolvePlugin("one")).ok, false);
+	assert.equal((await f.instance.resolve("plugin", "one")).ok, false);
+	f.advance();
 	f.replies.set(
 		"https://github.com/owner/one/releases/download/1.0.0/manifest.json",
 		plugin("3.0.0"),
 	);
-	assert.equal((await f.instance.resolvePlugin("one")).ok, false);
+	assert.equal((await f.instance.resolve("plugin", "one")).ok, false);
 });
 void test("a valid tagged-source manifest cannot override a mismatched plugin release attachment", async () => {
 	const f = registry();
@@ -221,7 +198,7 @@ void test("a valid tagged-source manifest cannot override a mismatched plugin re
 	});
 	f.replies.set("https://raw.githubusercontent.com/owner/one/1.0.0/manifest.json", plugin());
 	f.replies.set("https://raw.githubusercontent.com/owner/one/v1.0.0/manifest.json", plugin());
-	assert.equal((await f.instance.resolvePlugin("one")).ok, false);
+	assert.equal((await f.instance.resolve("plugin", "one")).ok, false);
 });
 void test("themes support branch distribution and compatible older releases", async () => {
 	const f = registry();
@@ -232,7 +209,7 @@ void test("themes support branch distribution and compatible older releases", as
 		version: "1.0.0",
 		minAppVersion: "1.0.0",
 	});
-	let result = await f.instance.resolveTheme("Minimal");
+	let result = await f.instance.resolve("theme", "Minimal");
 	assert.ok(result.ok);
 	assert.equal(result.branch, "stable");
 	f.replies.set(url, {
@@ -250,9 +227,9 @@ void test("themes support branch distribution and compatible older releases", as
 		version: "1.0.0",
 		minAppVersion: "1.0.0",
 	});
-	result = await f.instance.resolveTheme("Minimal");
+	result = await f.instance.resolve("theme", "Minimal");
 	assert.ok(result.ok);
-	assert.equal(result.version, "1.0.0");
+	assert.equal(result.tag, "1.0.0");
 });
 void test("version ordering handles numeric components and prereleases", () => {
 	for (const [low, high] of [
@@ -263,4 +240,61 @@ void test("version ordering handles numeric components and prereleases", () => {
 		assert.ok(compareSemver(parseSemver(low!)!, parseSemver(high!)!) < 0);
 	}
 	assert.equal(parseSemver("garbage"), null);
+});
+
+function desktopOnly() {
+	const f = registry(true);
+	const versions = ["2.0.0", "1.1.0", "1.0.0"];
+	f.replies.set(
+		"https://raw.githubusercontent.com/owner/one/HEAD/manifest.json",
+		plugin("2.0.0", "1.0.0", true),
+	);
+	f.replies.set(
+		"https://raw.githubusercontent.com/owner/one/HEAD/versions.json",
+		Object.fromEntries(versions.map((version) => [version, "1.0.0"])),
+	);
+	for (const version of versions)
+		f.replies.set(
+			`https://github.com/owner/one/releases/download/${version}/manifest.json`,
+			plugin(version, "1.0.0", true),
+		);
+	return f;
+}
+void test("an incompatible plugin is not looked up again until the cache expires", async () => {
+	const f = desktopOnly();
+	const first = await f.instance.resolve("plugin", "one");
+	assert.equal(first.ok, false);
+	assert.equal("unavailable" in first && first.unavailable, true);
+	const before = f.calls.length;
+	assert.deepEqual(await f.instance.resolve("plugin", "one"), first);
+	assert.equal(f.calls.length, before);
+	f.advance();
+	f.replies.set("https://raw.githubusercontent.com/owner/one/HEAD/manifest.json", plugin());
+	f.replies.set(
+		"https://github.com/owner/one/releases/download/1.0.0/manifest.json",
+		plugin("1.0.0"),
+	);
+	assert.equal((await f.instance.resolve("plugin", "one")).ok, true);
+});
+void test("a lookup with failed requests is retried instead of remembered", async () => {
+	for (const url of [
+		"https://github.com/owner/one/releases/download/1.1.0/manifest.json",
+		"https://raw.githubusercontent.com/owner/one/HEAD/versions.json",
+	]) {
+		const f = desktopOnly();
+		f.replies.set(url, new Error("Connection reset"));
+		const first = await f.instance.resolve("plugin", "one");
+		assert.equal(first.ok, false);
+		assert.equal("unavailable" in first && !!first.unavailable, false);
+		const before = f.calls.length;
+		await f.instance.resolve("plugin", "one");
+		assert.ok(f.calls.length > before);
+	}
+});
+void test("a theme without a manifest is reported as an old format", async () => {
+	const f = registry();
+	assert.deepEqual(await f.instance.resolve("theme", "Minimal"), {
+		ok: false,
+		reason: "This theme has no manifest. Plugback can’t sync themes in the old format.",
+	});
 });

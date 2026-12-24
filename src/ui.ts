@@ -1,4 +1,4 @@
-import type { Snapshot } from "./data.ts";
+import { isInstalled, key, type Snapshot } from "./data.ts";
 import {
 	PluginSettingTab,
 	Setting,
@@ -20,12 +20,15 @@ export function statusText(snapshot: Snapshot): string {
 			const detail = [snapshot.error?.message ?? "Something went wrong. Try checking again."];
 			if (snapshot.error?.code === "invalid-data")
 				detail.push("Check your vault’s sync for errors, then check again.");
-			return ["Unable to sync.", detail.filter(Boolean).join(" ")].filter(Boolean).join("\n");
+			return `Unable to sync.\n${detail.join(" ")}`;
 		}
 		case "idle":
-			if (!snapshot.initialized || snapshot.lastChecked === null) return "";
-			return snapshot.issues.length ? "Sync finished with errors." : "Up to date.";
+			if (snapshot.lastChecked === null) return "";
+			return failures(snapshot).length ? "Sync finished with errors." : "Up to date.";
 	}
+}
+function failures(snapshot: Snapshot) {
+	return snapshot.issues.filter((issue) => issue.code !== "unavailable");
 }
 export function counts(wanted: readonly string[], installed: ReadonlyMap<string, string>): string {
 	const missing = wanted.filter((id) => !installed.has(id)).length;
@@ -50,11 +53,10 @@ export class PlugbackSettingTab extends PluginSettingTab {
 	override getSettingDefinitions(): SettingDefinitionItem[] {
 		if (!this.core)
 			return [{ name: "Unable to sync.", desc: this.unavailable ?? "Plugback couldn’t start." }];
-		const { sync, issues, inventories, add } = this.definitions();
+		const { sync, issues, inventories } = this.definitions();
 		return [
 			{ type: "group", cls: "plugback-settings", items: [sync, issues] },
 			{ type: "group", cls: "plugback-settings", items: inventories },
-			{ type: "group", cls: "plugback-settings", items: [add] },
 		];
 	}
 	override display(): void {
@@ -67,11 +69,9 @@ export class PlugbackSettingTab extends PluginSettingTab {
 			return;
 		}
 		const root = this.containerEl.createDiv({ cls: "plugback-settings" });
-		const { sync, issues, inventories, add } = this.definitions();
-		for (const definition of [sync, issues, ...inventories, add]) {
+		const { sync, issues, inventories } = this.definitions();
+		for (const definition of [sync, issues, ...inventories]) {
 			const setting = new Setting(root).setName(definition.name);
-			if ("desc" in definition && typeof definition.desc === "string")
-				setting.setDesc(definition.desc);
 			definition.render(setting);
 		}
 	}
@@ -122,9 +122,10 @@ export class PlugbackSettingTab extends PluginSettingTab {
 			render: (setting: Setting) => {
 				setting.settingEl.addClass("plugback-issues");
 				return this.watch((snapshot) => {
-					setting.settingEl.hidden = snapshot.issues.length === 0;
+					const issues = failures(snapshot);
+					setting.settingEl.hidden = issues.length === 0;
 					setting.descEl.empty();
-					for (const issue of snapshot.issues) {
+					for (const issue of issues) {
 						const action = issue.action;
 						const item = setting.descEl.createDiv({ cls: "plugback-issue" });
 						item.createDiv({
@@ -136,8 +137,8 @@ export class PlugbackSettingTab extends PluginSettingTab {
 				});
 			},
 		};
-		const inventories = (["plugins", "themes"] as const).map((kind) => ({
-			name: kind === "plugins" ? "Plugins" : "Themes",
+		const inventories = (["plugin", "theme"] as const).map((kind) => ({
+			name: kind === "plugin" ? "Plugins" : "Themes",
 			render: (setting: Setting) => {
 				setting.settingEl.empty();
 				setting.settingEl.addClass("plugback-inventory-row");
@@ -151,62 +152,53 @@ export class PlugbackSettingTab extends PluginSettingTab {
 				const heading = summary.createSpan({ cls: "plugback-inventory-heading" });
 				heading.createSpan({
 					cls: "plugback-inventory-title",
-					text: kind === "plugins" ? "Plugins" : "Themes",
+					text: kind === "plugin" ? "Plugins" : "Themes",
 				});
 				const count = heading.createSpan({ cls: "plugback-inventory-count" });
 				const list = details.createDiv({ cls: "plugback-inventory-list" });
-				return this.watch((snapshot) => {
-					const wanted = snapshot.data?.[kind] ?? [];
-					const local = snapshot.installed?.[kind] ?? new Map<string, string>();
-					const unavailable =
-						kind === "plugins" ? "Plugin list unavailable." : "Theme list unavailable.";
-					count.setText(
-						!snapshot.installed ? "" : !snapshot.data ? unavailable : counts(wanted, local),
-					);
+				return this.watch(({ list: shared, installed, issues }) => {
 					const scrollTop = list.scrollTop;
 					list.empty();
-					if (!snapshot.installed || !snapshot.data) {
-						if (snapshot.installed)
-							list.createEl("p", {
-								cls: "plugback-empty",
-								text: unavailable,
-							});
-						return;
-					}
-					const ids = [...wanted].sort((a, b) =>
-						(local.get(a) ?? a).localeCompare(local.get(b) ?? b),
+					count.setText("");
+					if (!shared || !installed) return;
+					const desktopOnly = new Set(
+						issues
+							.filter((issue) => issue.code === "unavailable")
+							.map((issue) => key(issue.action)),
 					);
-					if (!ids.length)
-						list.createEl("p", { cls: "plugback-empty", text: `No ${kind} to sync.` });
-					for (const id of ids) {
+					const items = [...shared]
+						.filter(([item, number]) => item.startsWith(`${kind}:`) && isInstalled(number))
+						.map(([item]) => {
+							const id = item.slice(kind.length + 1);
+							return { item, id, name: installed.names.get(item) ?? id };
+						})
+						.sort((a, b) => a.name.localeCompare(b.name));
+					count.setText(
+						counts(
+							items.map(({ item }) => item).filter((item) => !desktopOnly.has(item)),
+							installed.names,
+						),
+					);
+					if (!items.length)
+						list.createEl("p", { cls: "plugback-empty", text: `No ${kind}s to sync.` });
+					for (const { item, id, name } of items) {
 						const row = list.createDiv({ cls: "plugback-extension" });
 						const label = row.createDiv({ cls: "plugback-extension-label" });
-						label.createSpan({ text: local.get(id) ?? id });
-						if (local.get(id) && local.get(id) !== id) label.createEl("small", { text: id });
+						label.createSpan({ text: name });
+						if (name !== id) label.createEl("small", { text: id });
 						row.createSpan({
 							cls: "plugback-extension-state",
-							text: local.has(id) ? "Installed" : "Missing",
+							text: installed.names.has(item)
+								? "Installed"
+								: desktopOnly.has(item)
+									? "Desktop only"
+									: "Missing",
 						});
 					}
 					list.scrollTop = scrollTop;
 				});
 			},
 		}));
-		const add = {
-			name: "Add from this device",
-			desc: "Include installed plugins and themes in sync.",
-			render: (setting: Setting) => {
-				let button: ButtonComponent;
-				setting.addButton((control) => {
-					button = control.setButtonText("Add").onClick(() => {
-						void this.core?.consolidate();
-					});
-				});
-				return this.watch((snapshot) => {
-					button.setDisabled(snapshot.phase === "checking" || snapshot.phase === "stopped");
-				});
-			},
-		};
-		return { sync, issues, inventories, add };
+		return { sync, issues, inventories };
 	}
 }

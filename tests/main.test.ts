@@ -15,7 +15,7 @@ interface Runtime {
 		subscribe(listener: (snapshot: Snapshot) => void): () => void;
 	};
 }
-function pluginFixture(installed = true) {
+function pluginFixture(installed = true, isMobile = false) {
 	const files = new Files();
 	const calls: string[] = [];
 	const notices: string[] = [];
@@ -124,7 +124,7 @@ function pluginFixture(installed = true) {
 					notices.push(message);
 				}
 			},
-			Platform: { isMobile: false },
+			Platform: { isMobile },
 			normalizePath: (path: string) => path,
 			requireApiVersion: () => true,
 			requestUrl: ({ url }: { url: string }) =>
@@ -148,10 +148,12 @@ function pluginFixture(installed = true) {
 		dir: ".custom/plugins/plugback",
 	});
 	return {
+		local,
 		plugin,
 		files,
 		calls,
 		notices,
+		network,
 		ready: () => ready(),
 		manager,
 		get cancellations() {
@@ -171,7 +173,7 @@ void test("production bundle starts, installs missing bytes, preserves settings,
 	assert.ok(seedCode.length < readFileSync("seed/main.js", "utf8").length);
 	assert.equal(seedCode.trim().split("\n").length, 1);
 	assert.ok(f.calls.includes("install:one"));
-	assert.deepEqual(f.notices, ["Plugback: synced 1 plugin."]);
+	assert.deepEqual(f.notices, ["Plugback: installed 1 plugin."]);
 	assert.ok(f.calls.includes("enable:one"));
 	assert.equal(f.files.content.get(".custom/plugins/one/data.json"), '{"user":"settings"}');
 	delete f.manager.plugins.one;
@@ -200,21 +202,18 @@ void test("native removal is observed and automatically reconciled by the assemb
 	await f.plugin.check();
 	const completed = deferred<void>();
 	const off = f.plugin.core.subscribe((snapshot) => {
-		if (snapshot.phase === "idle" && snapshot.data?.plugins.length === 0) {
+		if (snapshot.phase === "idle" && snapshot.list?.get("plugin:one") === 2) {
 			completed.resolve();
 		}
 	});
 	await f.manager.uninstallPlugin("one");
 	await completed.promise;
 	off();
-	assert.deepEqual(
-		(
-			JSON.parse(f.files.content.get(".custom/plugins/plugback/data.json")!) as {
-				plugins: string[];
-			}
-		).plugins,
-		[],
-	);
+	assert.deepEqual(JSON.parse(f.files.content.get(".custom/plugins/plugback/data.json")!), {
+		schemaVersion: 2,
+		"plugin:one": 2,
+	});
+	assert.equal(JSON.stringify(f.local.get("plugback")), `{"plugin:one":2}`);
 	f.plugin.onunload();
 });
 
@@ -225,9 +224,47 @@ void test("production bundle repairs empty plugin code without replacing its set
 	f.ready();
 	await f.plugin.check();
 	assert.ok(f.calls.includes("install:one"));
-	assert.deepEqual(f.notices, ["Plugback: repaired 1 plugin."]);
+	assert.deepEqual(f.notices, ["Plugback: installed 1 plugin."]);
 	assert.ok(f.calls.includes("enable:one"));
 	assert.ok(f.files.content.get(".custom/plugins/one/main.js"));
 	assert.equal(f.files.content.get(".custom/plugins/one/data.json"), '{"user":"settings"}');
+	f.plugin.onunload();
+});
+
+void test("production bundle explains old-format themes instead of showing an HTTP error", async () => {
+	const f = pluginFixture();
+	f.files.content.set(
+		".custom/plugins/plugback/data.json",
+		JSON.stringify({ schemaVersion: 1, plugins: ["one"], themes: ["Minimal"] }),
+	);
+	f.plugin.onload();
+	f.ready();
+	await f.plugin.check();
+	assert.deepEqual(
+		Array.from(f.plugin.core.snapshot.issues, (issue) => issue.message),
+		["This theme has no manifest. Plugback can’t sync themes in the old format."],
+	);
+	f.plugin.onunload();
+});
+
+void test("production bundle marks desktop-only plugins as unavailable on mobile", async () => {
+	const f = pluginFixture(false, true);
+	const manifest = {
+		id: "one",
+		name: "One",
+		version: "1.0.0",
+		minAppVersion: "1.0.0",
+		isDesktopOnly: true,
+	};
+	f.network.set("https://raw.githubusercontent.com/owner/one/HEAD/manifest.json", manifest);
+	f.network.set("https://github.com/owner/one/releases/download/1.0.0/manifest.json", manifest);
+	f.plugin.onload();
+	f.ready();
+	await f.plugin.check();
+	assert.deepEqual(
+		Array.from(f.plugin.core.snapshot.issues, (issue) => issue.code),
+		["unavailable"],
+	);
+	assert.equal(f.calls.includes("install:one"), false);
 	f.plugin.onunload();
 });

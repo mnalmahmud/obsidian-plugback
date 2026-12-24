@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { App } from "obsidian";
-import type { LifecycleObserver, RawPluginManager } from "../src/host.ts";
+import type { RawPluginManager } from "../src/host.ts";
 import { registerHooks } from "node:module";
 import { Registry, PLUGINS_REGISTRY_URL, THEMES_REGISTRY_URL } from "../src/registry.ts";
 import { Files, deferred, fixture } from "./helpers.ts";
@@ -115,16 +115,11 @@ function hostFixture() {
 		fetchJson: (url) =>
 			replies.has(url) ? Promise.resolve(replies.get(url)) : Promise.reject(new Error("404")),
 	});
-	const inspector = new Inspector(files, ".config", "plugback");
-	const extensions = new ObsidianExtensions(
-		app,
-		manager,
-		themeManager,
-		inspector,
-		registry,
-		pluginHook,
-		themeHook,
-	);
+	const inspector = new Inspector(files, ".config");
+	const extensions = new ObsidianExtensions(app, manager, themeManager, inspector, registry, {
+		plugin: pluginHook,
+		theme: themeHook,
+	});
 	return {
 		files,
 		calls,
@@ -320,11 +315,8 @@ void test("failed recorded-version downloads upgrade without overriding unloads 
 				`https://github.com/owner/${kind === "plugin" ? "one" : "theme"}/releases/download/0.9.0/manifest.json`,
 				manifest,
 			);
-			runtime.data = {
-				schemaVersion: 1,
-				plugins: kind === "plugin" ? [id] : [],
-				themes: kind === "theme" ? [id] : [],
-			};
+			runtime.list = new Map([[`${kind}:${id}`, 1]]);
+			runtime.applied = new Map();
 			runtime.services.extensions = f.extensions;
 			const core = runtime.core();
 			const attempts: string[] = [];
@@ -332,8 +324,7 @@ void test("failed recorded-version downloads upgrade without overriding unloads 
 				attempts.push(version);
 				if (version === "0.9.0") {
 					if (interruption === "unload") core.stop();
-					if (interruption === "remove from list")
-						runtime.data = { schemaVersion: 1, plugins: [], themes: [] };
+					if (interruption === "remove from list") runtime.list = new Map([[`${kind}:${id}`, 2]]);
 					throw new Error("Release files unavailable");
 				}
 			};
@@ -382,9 +373,9 @@ void test("repair classification includes leftover installation files but exclud
 	}
 });
 
-void test("native adapter refuses unlisted and protected removals", async () => {
+void test("native adapter refuses protected and unsafe removals", async () => {
 	const f = hostFixture();
-	for (const id of ["plugback", "plugback-seed", "custom", "../bad"]) {
+	for (const id of ["plugback", "plugback-seed", "../bad"]) {
 		assert.ok(
 			"skip" in
 				(await f.extensions.prepare({
@@ -461,15 +452,15 @@ void test("inspection distinguishes runnable extensions from settings-only folde
 	files.put("plugin", "good");
 	files.put("theme", "Minimal");
 	files.content.set(".config/plugins/settings-only/data.json", "{}");
-	const inspector = new Inspector(files, ".config", "plugback");
-	assert.deepEqual([...(await inspector.list("plugin"))], [["good", "good"]]);
+	const inspector = new Inspector(files, ".config");
+	assert.deepEqual([...(await inspector.list("plugin"))], [["plugin:good", "good"]]);
 	assert.equal(await inspector.has("theme", "Minimal"), true);
 	assert.equal(await inspector.has("plugin", "settings-only"), false);
 });
 
 void test("inspection rejects traversal, protected IDs, wrong identity, null, and malformed manifests", async () => {
 	const files = new Files();
-	const inspector = new Inspector(files, ".config", "plugback");
+	const inspector = new Inspector(files, ".config");
 	for (const id of ["plugback", "plugback-seed", "../escape", "/absolute"]) {
 		files.put("plugin", id);
 		assert.equal(await inspector.has("plugin", id), false);
@@ -492,15 +483,12 @@ void test("storage access errors are propagated and never mistaken for confirmed
 	files.beforeRead = () => {
 		throw Object.assign(new Error("Permission denied"), { code: "EACCES" });
 	};
-	await assert.rejects(
-		new Inspector(files, ".config", "plugback").list("plugin"),
-		/Permission denied/,
-	);
+	await assert.rejects(new Inspector(files, ".config").list("plugin"), /Permission denied/);
 });
 
 void test("zero-byte plugin and theme files are incomplete installations", async () => {
 	const files = new Files();
-	const inspector = new Inspector(files, ".config", "plugback");
+	const inspector = new Inspector(files, ".config");
 	for (const kind of ["plugin", "theme"] as const) {
 		const id = kind === "plugin" ? "one" : "Minimal";
 		files.put(kind, id);
@@ -509,225 +497,103 @@ void test("zero-byte plugin and theme files are incomplete installations", async
 			"",
 		);
 		assert.equal(await inspector.has(kind, id), false);
-		assert.equal((await inspector.list(kind)).size, 0);
+		assert.equal((await inspector.list(kind)).length, 0);
 	}
 });
 
-void test("native failures and inspection failures finish their event sequence without reporting a change", async (t) => {
-	t.mock.method(console, "error", () => {});
-	for (const failure of ["native", "inspection"] as const) {
+void test("themes are refreshed after a failed change, which may leave partial files", async () => {
+	const f = hostFixture();
+	f.themeManager.installTheme = () => Promise.reject(new Error("Disk full"));
+	const prepared = await f.extensions.prepare({ kind: "theme", id: "Minimal", present: true });
+	assert.ok("run" in prepared);
+	await assert.rejects(prepared.run(), /Disk full/);
+	assert.deepEqual(f.calls, ["refresh-themes"]);
+});
+
+void test("user removals are reported once confirmed; Plugback’s own changes are not", async () => {
+	for (const [kind, id] of [
+		["plugin", "one"],
+		["theme", "Minimal"],
+	] as const) {
 		const f = hostFixture();
 		const events: string[] = [];
-		if (failure === "native") {
-			f.manager.uninstallPlugin = async () => {
-				throw new Error("Native removal failed");
-			};
-		}
-		const detach = f.pluginHook.observe({
-			emit: (event) => {
-				events.push(event.type);
-			},
-			hasValidInstallation: async () => {
-				throw new Error("Inspection failed");
-			},
+		const hook = kind === "plugin" ? f.pluginHook : f.themeHook;
+		const originals = [f.manager.installPlugin, f.themeManager.removeTheme];
+		const detach = hook.observe(
+			(event) => events.push("key" in event ? event.key : event.type),
+			(name) => f.inspector.has(kind, name),
+		);
+		const install = () =>
+			kind === "plugin"
+				? f.manager.installPlugin("owner/one", "1.0.0", pluginManifest)
+				: f.themeManager.installTheme({ name: id });
+		const remove = (name: string = id) =>
+			kind === "plugin" ? f.manager.uninstallPlugin(name) : f.themeManager.removeTheme(name);
+		await hook.runManaged(id, async () => {
+			await install();
+			await remove();
 		});
-		if (failure === "native") {
-			await assert.rejects(f.manager.uninstallPlugin("one"), /Native removal failed/);
-		} else {
-			await f.manager.uninstallPlugin("one");
-		}
-		assert.deepEqual(events, ["started", "finished"]);
+		assert.deepEqual(events, []);
+		await install();
+		assert.deepEqual(events.splice(0), ["started", "finished"]);
+		await remove("../unsafe");
+		assert.deepEqual(events.splice(0), ["started", "finished"]);
+		await remove();
+		assert.deepEqual(events, ["started", `${kind}:${id}`, "finished"]);
 		detach();
+		assert.deepEqual([f.manager.installPlugin, f.themeManager.removeTheme], originals);
 	}
 });
 
-void test("detaching during inspection suppresses the remaining native events", async () => {
+void test("failed or unconfirmed removals are not reported", async (t) => {
+	t.mock.method(console, "error", () => {});
+	for (const failure of ["native", "still installed", "inspection"] as const) {
+		const f = hostFixture();
+		const events: string[] = [];
+		if (failure === "native")
+			f.manager.uninstallPlugin = () => Promise.reject(new Error("Native removal failed"));
+		f.pluginHook.observe(
+			(event) => events.push(event.type),
+			() =>
+				failure === "inspection" ? Promise.reject(new Error("Disk failed")) : Promise.resolve(true),
+		);
+		const job = f.manager.uninstallPlugin("one");
+		if (failure === "native") await assert.rejects(job, /Native removal failed/);
+		else await job;
+		assert.deepEqual(events, ["started", "finished"]);
+	}
+});
+
+void test("detaching while a removal is being confirmed suppresses its report", async () => {
 	const f = hostFixture();
 	const entered = deferred<void>();
-	const release = deferred<boolean>();
+	const inspection = deferred<boolean>();
 	const events: string[] = [];
-	const detach = f.pluginHook.observe({
-		emit: (event) => {
-			events.push(event.type);
-		},
-		hasValidInstallation: () => {
+	const detach = f.pluginHook.observe(
+		(event) => events.push(event.type),
+		() => {
 			entered.resolve();
-			return release.promise;
+			return inspection.promise;
 		},
-	});
+	);
 	const job = f.manager.uninstallPlugin("one");
 	await entered.promise;
 	detach();
-	release.resolve(false);
+	inspection.resolve(false);
 	await job;
 	assert.deepEqual(events, ["started"]);
 });
 
-void test("lifecycle records successful native actions, suppresses managed actions, and restores methods", async () => {
-	const f = hostFixture();
-	const events: string[] = [];
-	const observer: LifecycleObserver = {
-		emit: (event) => {
-			events.push(
-				event.type === "changed"
-					? `${event.action.present ? "add" : "delete"}:${event.action.id}`
-					: event.type,
-			);
-		},
-		hasValidInstallation: (id) => f.inspector.has("plugin", id),
-	};
-	const original = f.manager.installPlugin;
-	f.pluginHook.observe(observer);
-	const detach = f.pluginHook.observe(observer);
-	await f.manager.installPlugin("owner/one", "1.0.0", pluginManifest);
-	assert.deepEqual(events, ["started", "add:one", "finished"]);
-	events.length = 0;
-	await f.pluginHook.runManaged("one", () =>
-		f.manager.installPlugin("owner/one", "1.0.0", pluginManifest),
-	);
-	assert.equal(events.length, 0);
-	await f.manager.uninstallPlugin("one");
-	assert.deepEqual(events, ["started", "delete:one", "finished"]);
-	detach();
-	assert.equal(f.manager.installPlugin, original);
-});
-
-void test("detaching while a native action is pending suppresses its late lifecycle callback", async () => {
-	const f = hostFixture();
-	const waiting = deferred<void>();
-	let callbacks = 0;
-	f.manager.uninstallPlugin = () => waiting.promise;
-	const detach = f.pluginHook.observe({
-		emit: (event) => {
-			if (event.type !== "started") {
-				callbacks++;
-			}
-		},
-		hasValidInstallation: async () => false,
-	});
-	const job = f.manager.uninstallPlugin("one");
-	detach();
-	waiting.resolve();
-	await job;
-	assert.equal(callbacks, 0);
-});
-
-void test("nested managed calls stay suppressed until the outer call finishes and failures release suppression", async () => {
-	const f = hostFixture();
-	const events: string[] = [];
-	const detach = f.pluginHook.observe({
-		emit: (event) => {
-			events.push(event.type);
-		},
-		hasValidInstallation: (id) => f.inspector.has("plugin", id),
-	});
-	await f.pluginHook.runManaged("one", async () => {
-		await f.pluginHook.runManaged("one", () =>
-			f.manager.installPlugin("owner/one", "1.0.0", pluginManifest),
-		);
-		await f.manager.uninstallPlugin("one");
-	});
-	assert.equal(events.length, 0);
-	await assert.rejects(
-		f.pluginHook.runManaged("one", async () => {
-			throw new Error("Installer failed");
-		}),
-		/Installer failed/,
-	);
-	await f.manager.installPlugin("owner/one", "1.0.0", pluginManifest);
-	assert.deepEqual(events, ["started", "changed", "finished"]);
-	detach();
-});
-
-void test("theme observations use theme names and restore both removal methods", async () => {
-	const f = hostFixture();
-	const changes: string[] = [];
-	const originalRemove = f.themeManager.removeTheme;
-	const themes = Object.assign(f.themeManager, { uninstallTheme: originalRemove });
-	const detach = f.themeHook.observe({
-		emit: (event) => {
-			if (event.type === "changed") {
-				changes.push(`${event.action.kind}:${event.action.id}:${event.action.present}`);
-			}
-		},
-		hasValidInstallation: (id) => f.inspector.has("theme", id),
-	});
-	await themes.installTheme({ name: "Minimal" });
-	await themes.uninstallTheme("Minimal");
-	await themes.installTheme({ name: "Minimal" });
-	await themes.removeTheme("Minimal");
-	assert.deepEqual(changes, [
-		"theme:Minimal:true",
-		"theme:Minimal:false",
-		"theme:Minimal:true",
-		"theme:Minimal:false",
-	]);
-	detach();
-	assert.equal(themes.removeTheme, originalRemove);
-	assert.equal(themes.uninstallTheme, originalRemove);
-});
-
-void test("unsubscribing restores inherited manager methods without leaving own properties", () => {
+void test("detaching restores inherited methods without leaving own properties", () => {
 	const f = hostFixture();
 	const manager = Object.create(f.manager) as RawPluginManager;
-	const hook = createLifecycleHook("plugin", manager);
-	const detach = hook.observe({ emit: () => {}, hasValidInstallation: async () => true });
+	const detach = createLifecycleHook("plugin", manager).observe(
+		() => {},
+		async () => true,
+	);
 	assert.equal(Object.hasOwn(manager, "installPlugin"), true);
 	detach();
 	assert.equal(Object.hasOwn(manager, "installPlugin"), false);
-	assert.equal(manager.installPlugin, f.manager.installPlugin);
-});
-
-void test("a delayed installation observation cannot overwrite a newer confirmed removal", async () => {
-	const f = hostFixture();
-	const entered = deferred<void>();
-	const inspection = deferred<boolean>();
-	const changes: boolean[] = [];
-	let first = true;
-	const detach = f.pluginHook.observe({
-		emit: (event) => {
-			if (event.type === "changed") changes.push(event.action.present);
-		},
-		hasValidInstallation: (id) => {
-			if (first) {
-				first = false;
-				entered.resolve();
-				return inspection.promise;
-			}
-			return f.inspector.has("plugin", id);
-		},
-	});
-	const installing = f.manager.installPlugin("owner/one", "1.0.0", pluginManifest);
-	await entered.promise;
-	await f.manager.uninstallPlugin("one");
-	inspection.resolve(true);
-	await installing;
-	assert.deepEqual(changes, [false]);
-	detach();
-});
-
-void test("a failed newer native operation does not discard an earlier confirmed change", async () => {
-	const f = hostFixture();
-	f.manager.uninstallPlugin = () => Promise.reject(new Error("Removal failed"));
-	const entered = deferred<void>();
-	const inspection = deferred<boolean>();
-	const changes: boolean[] = [];
-	const detach = f.pluginHook.observe({
-		emit: (event) => {
-			if (event.type === "changed") changes.push(event.action.present);
-		},
-		hasValidInstallation: () => {
-			entered.resolve();
-			return inspection.promise;
-		},
-	});
-	const installing = f.manager.installPlugin("owner/one", "1.0.0", pluginManifest);
-	await entered.promise;
-	await assert.rejects(f.manager.uninstallPlugin("one"), /Removal failed/);
-	inspection.resolve(true);
-	await installing;
-	assert.deepEqual(changes, [true]);
-	detach();
 });
 
 void test("seed maintenance writes code before manifest and enables once", async () => {

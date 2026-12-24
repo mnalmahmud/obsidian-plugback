@@ -165,12 +165,6 @@ function settingsFixture(snapshot: Snapshot) {
 	};
 }
 
-function click(tab: { containerEl: Element }, text: string): void {
-	const button = tab.containerEl.buttons.findLast((button) => button.text === text);
-	assert.ok(button, `Missing ${text}`);
-	assert.equal(button.disabled, false);
-	button.click();
-}
 void test("settings subscribe only while visible and read snapshots without inspection", () => {
 	const f = fixture();
 	const core = f.core();
@@ -194,31 +188,14 @@ void test("settings subscribe only while visible and read snapshots without insp
 	assert.equal(unsubscribed, subscribed);
 	assert.equal(f.scans, 0);
 });
-void test("settings provide Check now and a single additive consolidation action", async () => {
+void test("Check now is the only action and is disabled during a running check", () => {
 	const f = fixture();
-	const core = f.core();
-	const tab = new ui.PlugbackSettingTab({}, {}, core, null);
-	tab.display();
-	assert.deepEqual(
-		tab.containerEl.buttons.map((button) => button.text),
-		["Check now", "Add"],
-	);
-	f.plugins.set("p2", "Two");
-	click(tab, "Add");
-	await core.check();
-	assert.deepEqual(f.data?.plugins, ["p1", "p2"]);
-	tab.hide();
-});
-void test("actions are disabled during a running check", () => {
-	const f = fixture();
-	const snapshot = f.core().snapshot;
-	snapshot.phase = "checking";
+	const snapshot: Snapshot = { ...f.core().snapshot, phase: "checking" };
 	const tab = new ui.PlugbackSettingTab({}, {}, { snapshot, subscribe: () => () => {} }, null);
 	tab.display();
-	assert.equal(tab.containerEl.buttons.length, 2);
-	assert.equal(
-		tab.containerEl.buttons.every((button) => button.disabled),
-		true,
+	assert.deepEqual(
+		tab.containerEl.buttons.map(({ text, disabled }) => [text, disabled]),
+		[["Check now", true]],
 	);
 	tab.hide();
 });
@@ -229,11 +206,11 @@ void test("status is derived from typed state and preserves actionable storage g
 	assert.equal(ui.statusText(core.snapshot), "");
 	await core.check();
 	assert.equal(ui.statusText(core.snapshot), "Up to date.");
-	const snapshot = core.snapshot;
+	const snapshot: Snapshot = { ...core.snapshot };
 	snapshot.phase = "error";
 	snapshot.error = {
-		code: "missing-data",
-		message: "Your saved plugin and theme list is missing. Restore it to continue syncing.",
+		code: "failed",
+		message: "Disk full",
 	};
 	assert.equal(ui.statusText(snapshot), `Unable to sync.\n${snapshot.error.message}`);
 	snapshot.error = { code: "invalid-data", message: "Invalid" };
@@ -243,8 +220,6 @@ void test("status is derived from typed state and preserves actionable storage g
 		ui.statusText(snapshot),
 		"Unable to sync.\nSomething went wrong. Try checking again.",
 	);
-	snapshot.error = { code: "storage", message: "" };
-	assert.equal(ui.statusText(snapshot), "Unable to sync.");
 });
 void test("counts include only synced extensions and show missing only when needed", () => {
 	assert.equal(
@@ -274,10 +249,12 @@ void test("snapshot updates retain controls and open inventories while showing f
 	const f = fixture();
 	const core = f.core();
 	await core.check();
-	const snapshot = core.snapshot;
-	const ids = Array.from({ length: 30 }, (_, i) => `p${i + 1}`);
-	snapshot.data!.plugins = ids;
-	snapshot.installed!.plugins = new Map(ids.map((id) => [id, id]));
+	const items = Array.from({ length: 30 }, (_, i) => `plugin:p${i + 1}`);
+	const snapshot: Snapshot = {
+		...core.snapshot,
+		list: new Map(items.map((item) => [item, 1])),
+		installed: { names: new Map(items.map((item) => [item, item])), directory: new Set() },
+	};
 	const { tab, render } = settingsFixture(snapshot);
 	tab.display();
 	const root = tab.containerEl.find("plugback-settings")!;
@@ -288,7 +265,7 @@ void test("snapshot updates retain controls and open inventories while showing f
 	const check = tab.containerEl.buttons[0];
 	snapshot.phase = "checking";
 	render(snapshot);
-	assert.equal(tab.containerEl.buttons.length, 2);
+	assert.equal(tab.containerEl.buttons.length, 1);
 	assert.equal(tab.containerEl.buttons[0], check);
 	assert.equal(check!.disabled, true);
 	assert.equal(root.find("plugback-inventory"), inventory);
@@ -297,7 +274,7 @@ void test("snapshot updates retain controls and open inventories while showing f
 	snapshot.phase = "idle";
 	snapshot.issues = [
 		{
-			code: "operation",
+			code: "failed",
 			action: { kind: "plugin", id: "p2", present: true },
 			message: "Download failed",
 		},
@@ -317,51 +294,52 @@ void test("snapshot updates retain controls and open inventories while showing f
 	tab.hide();
 });
 
-void test("inventories show only synced plugins and themes, including missing entries", async () => {
+void test("inventories show wanted plugins and themes, including missing and desktop-only ones", () => {
 	const f = fixture();
-	const core = f.core();
-	const { tab, render } = settingsFixture(core.snapshot);
+	const empty = f.core().snapshot;
+	const { tab, render } = settingsFixture(empty);
 	tab.display();
-	assert.doesNotMatch(tab.containerEl.content, /Not checked yet|Run a check to load the list/);
-	assert.doesNotMatch(tab.containerEl.content, /0 installed/);
-	await core.check();
-	const snapshot = core.snapshot;
-	snapshot.data = {
-		schemaVersion: 1,
-		plugins: ["p1", "missing"],
-		themes: ["Synced Theme", "Missing Theme"],
-	};
-	snapshot.installed = {
-		plugins: new Map([
-			["p1", "One"],
-			["p2", "Two"],
-			["custom", "Custom"],
+	assert.doesNotMatch(tab.containerEl.content, /installed|No plugins/);
+	const snapshot: Snapshot = {
+		...empty,
+		phase: "idle",
+		lastChecked: 1,
+		list: new Map([
+			["plugin:p1", 1],
+			["plugin:missing", 1],
+			["plugin:desk", 3],
+			["plugin:removed", 2],
+			["theme:Synced Theme", 1],
 		]),
-		themes: new Map([
-			["Synced Theme", "Synced Theme"],
-			["Local Theme", "Local Theme"],
-			["Custom Theme", "Custom Theme"],
-		]),
-		managedPlugins: new Set(["p1", "p2"]),
-		managedThemes: new Set(["Synced Theme", "Local Theme"]),
+		installed: {
+			names: new Map([
+				["plugin:p1", "One"],
+				["plugin:private", "Private"],
+				["theme:Synced Theme", "Synced Theme"],
+			]),
+			directory: new Set(),
+		},
+		issues: [
+			{
+				code: "unavailable",
+				action: { kind: "plugin", id: "desk", present: true },
+				message: "This plugin is only available on desktop.",
+			},
+		],
 	};
 	render(snapshot);
-	assert.match(tab.containerEl.content, /1 installed · 1 missing/);
-	assert.match(tab.containerEl.content, /One p1 Installed/);
-	assert.match(tab.containerEl.content, /Synced Theme Installed/);
-	assert.match(tab.containerEl.content, /Missing Theme Missing/);
-	assert.doesNotMatch(tab.containerEl.content, /Custom|Two|Local Theme/);
-	assert.match(tab.containerEl.content, /missing Missing/);
-	snapshot.data = { schemaVersion: 1, plugins: [], themes: [] };
-	render(snapshot);
+	const { content } = tab.containerEl;
+	assert.match(content, /Up to date/);
+	assert.equal(tab.containerEl.find("plugback-issues")!.hidden, true);
+	assert.match(content, /1 installed · 1 missing/);
+	assert.match(content, /One p1 Installed/);
+	assert.match(content, /missing Missing/);
+	assert.match(content, /desk Desktop only/);
+	assert.match(content, /Synced Theme Installed/);
+	assert.doesNotMatch(content, /removed|Private/);
+	render({ ...snapshot, list: new Map() });
 	assert.match(tab.containerEl.content, /No plugins to sync/);
 	assert.match(tab.containerEl.content, /No themes to sync/);
-	assert.doesNotMatch(tab.containerEl.content, /One|Synced Theme|Custom|Two|Local Theme/);
-	snapshot.data = null;
-	render(snapshot);
-	assert.match(tab.containerEl.content, /Plugin list unavailable/);
-	assert.match(tab.containerEl.content, /Theme list unavailable/);
-	assert.doesNotMatch(tab.containerEl.content, /One|Synced Theme|Custom|Two|Local Theme/);
 	tab.hide();
 });
 
@@ -370,13 +348,12 @@ void test("declarative settings render independent searchable rows without neste
 	const core = f.core();
 	const tab = new ui.PlugbackSettingTab({}, {}, core, null);
 	const groups = tab.getSettingDefinitions();
-	assert.equal(groups.length, 3);
+	assert.equal(groups.length, 2);
 	assert.deepEqual(Array.from(groups.flatMap((group) => group.items.map((item) => item.name))), [
 		"Sync",
 		"Couldn’t sync",
 		"Plugins",
 		"Themes",
-		"Add from this device",
 	]);
 	assert.deepEqual(Array.from(groups[0]!.items[0]!.aliases!), ["Check now"]);
 	assert.equal(f.scans, 0);
@@ -393,7 +370,7 @@ void test("declarative settings render independent searchable rows without neste
 	});
 	assert.deepEqual(
 		root.buttons.map((button) => button.text),
-		["Check now", "Add"],
+		["Check now"],
 	);
 	for (const { setting } of rows) {
 		assert.equal(
@@ -406,7 +383,11 @@ void test("declarative settings render independent searchable rows without neste
 	const plugins = rows.find((row) => row.name === "Plugins")!;
 	const before = plugins.setting.settingEl.content;
 	plugins.cleanup();
-	f.data = { schemaVersion: 1, plugins: ["p1", "p2"], themes: ["Minimal"] };
+	f.list = new Map([
+		["plugin:p1", 1],
+		["plugin:p2", 1],
+		["theme:Minimal", 1],
+	]);
 	await core.check();
 	assert.equal(plugins.setting.settingEl.content, before);
 	assert.match(rows.find((row) => row.name === "Themes")!.setting.settingEl.content, /1 installed/);
