@@ -7,7 +7,7 @@ export default tseslint.config(
 	{
 		ignores: ["node_modules/**", "main.js", "*.mjs", "tests/**/*.cjs"],
 	},
-	js.configs.recommended,
+	{ files: ["**/*.{js,mjs,ts}"], ...js.configs.recommended },
 	...tseslint.configs.recommendedTypeChecked,
 	...obsidianmd.configs.recommended,
 	{
